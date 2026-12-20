@@ -6,14 +6,18 @@ Installs Strato on a new Ubuntu machine (24.04 or newer, x86_64), on any provide
 curl -fsSL https://raw.githubusercontent.com/veevardhan/strato-public/main/install.sh | sudo bash
 ```
 
-You need the **Strato key** you were given. The installer asks for it, then for your domain and a short name for this
-server. Before you start:
+You need the **install key** you were given (`SIK-…`). It works once, on one server. Before you start:
 
-- point your domain's DNS A record at this machine;
-- allow ports 80 and 443 in your provider's firewall.
+- point your domain's DNS A record at this machine (the domain you were onboarded with);
+- allow ports 80 and 443 in your provider's firewall;
+- know how to open your provider's web console: the installer closes SSH to the internet when it finishes.
 
-The installer sets up Docker, Strato, HTTPS, nightly backups and automatic updates. Updates install only while the
-server's deploy lock is off (Settings > Server), and the lock switches itself off over the weekend.
+The installer activates the key, then sets up Docker, Strato, HTTPS, nightly backups and automatic updates. It offers
+to sign this server in to Tailscale (optional; the way in by SSH once SSH is closed). It ends with a one-time setup
+link: open it to choose Strato's password, add a passkey and save your recovery codes.
 
-This repository holds only this small starter. It contains no key and no Strato code: the key downloads Strato's real
-installer from its private package. You can replace the key later in Strato under Settings > Server > Strato key.
+Updates install only while the server's deploy lock is off (Settings > Server), and the lock switches itself off over
+the weekend.
+
+This repository holds only this small starter. It contains no key and no Strato code: Strato's real installer comes
+from its private image once your install key is accepted.

@@ -3,21 +3,22 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/veevardhan/strato-public/main/install.sh | sudo bash
 #
-# This starter holds no key and no Strato code. It asks for the Strato key you were given (a GitHub token that can only
-# download Strato), downloads Strato's real installer with it from Strato's private package, and runs it. That
-# installer asks for the domain and a host name, then installs Strato with HTTPS, backups and automatic updates.
-# Without a valid key nothing is downloaded or installed.
+# This starter holds no key and no Strato code. It asks for the install key you were given (SIK-XXXX-XXXX-XXXX-XXXX-XXXX,
+# made in Strato Admin when the server was onboarded there, with its domain), activates it with Strato Admin for this
+# machine (once: the same key is refused on any other server), and gets back this server's domain, its licence and its
+# update access. It then downloads Strato's real installer through Strato Admin and runs it: an optional Tailscale
+# sign-in, Strato with HTTPS, backups and automatic updates, SSH closed to the internet (web and Tailscale stay open),
+# and a one-time link where you choose Strato's password and add a passkey.
 #
 # Without questions:
-#   curl -fsSL .../install.sh | sudo STRATO_PULL_TOKEN=ghp_... bash -s -- --domain strato.example.com --host-name acme --yes
+#   curl -fsSL .../install.sh | sudo STRATO_INSTALL_KEY=SIK-... bash -s -- --host-name acme --yes [--no-tailscale] [--keep-ssh]
 #
 # Source: deploy/install/public-install.sh in the Strato repository; the public repository strato-public carries a
 # copy as install.sh. The real installer is deploy/install/strato-new-host.sh, inside the image.
 set -euo pipefail
 
-IMAGE=${STRATO_UPDATE_IMAGE:-ghcr.io/veevardhan/strato:main}
-PULL_USER=${STRATO_PULL_USER:-veevardhan}
-REGISTRY=${IMAGE%%/*}
+ADMIN_URL=${STRATO_ADMIN_URL:-https://console.grislygeneral.com}
+ADMIN_URL=${ADMIN_URL%/}
 INSTALLER=/app/host/deploy/install/strato-new-host.sh
 
 die() { printf 'strato-install: %s\n' "$*" >&2; exit 1; }
@@ -25,14 +26,16 @@ die() { printf 'strato-install: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run it with sudo:  curl -fsSL https://raw.githubusercontent.com/veevardhan/strato-public/main/install.sh | sudo bash"
 [ "$(uname -s)" = Linux ] && command -v apt-get >/dev/null || die "Strato installs on Ubuntu"
 [ "$(uname -m)" = x86_64 ] || die "this machine is $(uname -m); Strato needs x86_64 (the IB Gateway is x64 only)"
+command -v curl >/dev/null || die "needs curl (apt-get install curl)"
 
 echo "Strato installer"
-if [ -z "${STRATO_PULL_TOKEN:-}" ]; then
-  [ -r /dev/tty ] || die "no terminal to ask for the Strato key; set STRATO_PULL_TOKEN"
-  read -r -s -p "Strato key (starts with ghp_): " STRATO_PULL_TOKEN < /dev/tty; echo
+KEY=${STRATO_INSTALL_KEY:-}
+if [ -z "$KEY" ]; then
+  [ -r /dev/tty ] || die "no terminal to ask for the install key; set STRATO_INSTALL_KEY"
+  read -r -p "Install key (SIK-XXXX-XXXX-XXXX-XXXX-XXXX): " KEY < /dev/tty
 fi
-STRATO_PULL_TOKEN=$(tr -d '[:space:]' <<< "$STRATO_PULL_TOKEN")
-grep -Eq '^ghp_[A-Za-z0-9]{36}$' <<< "$STRATO_PULL_TOKEN" || die "that is not a Strato key (ghp_ and 36 letters and digits)"
+KEY=$(tr -d '[:space:]' <<< "$KEY" | tr 'a-z' 'A-Z')
+grep -Eq '^SIK(-[A-Z2-7]{4}){5}$' <<< "$KEY" || die "that is not a Strato install key (SIK- and five groups of four letters and digits)"
 
 if ! command -v docker >/dev/null; then
   echo "== Docker"
@@ -40,18 +43,60 @@ if ! command -v docker >/dev/null; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
+command -v python3 >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null
 
-echo "== the Strato installer"
 WORK=$(mktemp -d /tmp/strato-install.XXXXXX)
+chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
-# The key goes on stdin into a throwaway docker config, never onto a command line
-printf '%s\n' "$STRATO_PULL_TOKEN" | DOCKER_CONFIG="$WORK/dc" docker login "$REGISTRY" -u "$PULL_USER" --password-stdin >/dev/null 2>&1 \
-  || die "this Strato key was refused (deleted, expired, or not the key you were given)"
-DOCKER_CONFIG="$WORK/dc" docker pull --quiet "$IMAGE" >/dev/null || die "could not download Strato ($IMAGE)"
+
+# ------------------------------------------------------------------------------------- activation with Strato Admin
+# What leaves this machine is a hash of its machine id, never the id itself (backend/licence.py machine_hash)
+mid=$(tr -d '[:space:]' < "${STRATO_MACHINE_ID_FILE:-/etc/machine-id}" 2>/dev/null | tr 'A-F' 'a-f')
+grep -Eq '^[0-9a-f]{32}$' <<< "$mid" || die "this machine has no machine id (/etc/machine-id); run systemd-machine-id-setup"
+MACHINE=$(printf 'strato-machine\n%s' "$mid" | sha256sum | cut -d' ' -f1)
+echo "== activating the install key with Strato Admin ($ADMIN_URL)"
+code=$(curl -sS -m 30 -o "$WORK/activation.json" -w '%{http_code}' -H 'Content-Type: application/json' -H 'User-Agent: strato-install' \
+  --data "{\"install_key\":\"$KEY\",\"machine\":\"$MACHINE\"}" "$ADMIN_URL/strato-admin/activate") \
+  || die "could not reach Strato Admin at $ADMIN_URL (no internet, or it is down); try again in a few minutes"
+if [ "$code" != 200 ]; then
+  why=$(python3 -c 'import json, sys; print(str(json.load(open(sys.argv[1])).get("detail") or ""))' "$WORK/activation.json" 2>/dev/null || true)
+  die "Strato Admin refused the install key: ${why:-HTTP $code}"
+fi
+# The answer, one checked value per line: domain, server code, update secret, image, Strato Admin's address, licence,
+# client, licence end
+python3 - "$WORK/activation.json" > "$WORK/activation.txt" <<'PY' || die "Strato Admin's answer was not understood"
+import json, re, sys
+a = json.load(open(sys.argv[1]))
+checks = {"domain": r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", "server": r"^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$",
+          "update_secret": r"^[A-Za-z0-9_-]{20,128}$", "update_image": r"^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+:[A-Za-z0-9._-]+$",
+          "admin_url": r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?$", "licence": r"^SL1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"}
+for k, rx in checks.items():
+    if not re.match(rx, str(a.get(k) or "")):
+        sys.exit(f"bad {k}")
+client = re.sub(r"[\x00-\x1f]", " ", str(a.get("client") or ""))[:80]
+expires = str(a.get("expires") or "")
+for v in (a["domain"], a["server"], a["update_secret"], a["update_image"], a["admin_url"], a["licence"], client,
+          expires if re.match(r"^\d{4}-\d{2}-\d{2}$", expires) else ""):
+    print(v)
+PY
+{ read -r DOMAIN; read -r SERVER; read -r SECRET; read -r IMAGE; read -r GOT_ADMIN_URL; read -r LICENCE; read -r CLIENT; read -r ENDS; } \
+  < "$WORK/activation.txt"
+rm -f "$WORK/activation.json" "$WORK/activation.txt"
+echo "   ${CLIENT:-this client}: https://$DOMAIN (server $SERVER), licence ${ENDS:+until $ENDS}${ENDS:-with no end date}"
+
+# ----------------------------------------------------------------------------------------- the installer, from the image
+echo "== the Strato installer"
+REGISTRY=${IMAGE%%/*}
+# The update access goes on stdin into a throwaway docker config, never onto a command line
+printf '%s\n' "$SECRET" | DOCKER_CONFIG="$WORK/dc" docker login "$REGISTRY" -u "$SERVER" --password-stdin >/dev/null 2>&1 \
+  || die "$REGISTRY refused this server's update access just after activating it; try again in a few minutes"
+DOCKER_CONFIG="$WORK/dc" docker pull --quiet "$IMAGE" >/dev/null || die "could not download Strato ($IMAGE); Strato Admin may have no GitHub key yet"
 DOCKER_CONFIG="$WORK/dc" docker logout "$REGISTRY" >/dev/null 2>&1 || true
 rm -rf "$WORK/dc"
 docker run --rm --entrypoint cat "$IMAGE" "$INSTALLER" > "$WORK/strato-new-host.sh" 2>/dev/null && [ -s "$WORK/strato-new-host.sh" ] \
   || die "this Strato version carries no installer"
 
-export STRATO_PULL_TOKEN STRATO_UPDATE_IMAGE="$IMAGE" STRATO_PULL_USER="$PULL_USER"
-bash "$WORK/strato-new-host.sh" "$@"
+export STRATO_PULL_TOKEN="$SECRET" STRATO_PULL_USER="$SERVER" STRATO_UPDATE_IMAGE="$IMAGE" \
+  STRATO_LICENCE="$LICENCE" STRATO_ADMIN_URL="$GOT_ADMIN_URL" STRATO_SERVER_CODE="$SERVER" STRATO_CLIENT="$CLIENT" \
+  STRATO_LICENCE_ENDS="$ENDS" STRATO_DOMAIN_FIXED="$DOMAIN"
+bash "$WORK/strato-new-host.sh" --domain "$DOMAIN" "$@"
