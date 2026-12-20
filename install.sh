@@ -82,14 +82,30 @@ PY
 { read -r DOMAIN; read -r SERVER; read -r SECRET; read -r IMAGE; read -r GOT_ADMIN_URL; read -r LICENCE; read -r CLIENT; read -r ENDS; } \
   < "$WORK/activation.txt"
 rm -f "$WORK/activation.json" "$WORK/activation.txt"
-echo "   ${CLIENT:-this client}: https://$DOMAIN (server $SERVER), licence ${ENDS:+until $ENDS}${ENDS:-with no end date}"
+ends_said="with no end date"; [ -z "$ENDS" ] || ends_said="until $ENDS"
+echo "   ${CLIENT:-this client}: https://$DOMAIN (server $SERVER), licence $ends_said"
 
 # ----------------------------------------------------------------------------------------- the installer, from the image
 echo "== the Strato installer"
 REGISTRY=${IMAGE%%/*}
-# The update access goes on stdin into a throwaway docker config, never onto a command line
-printf '%s\n' "$SECRET" | DOCKER_CONFIG="$WORK/dc" docker login "$REGISTRY" -u "$SERVER" --password-stdin >/dev/null 2>&1 \
-  || die "$REGISTRY refused this server's update access just after activating it; try again in a few minutes"
+# A machine an earlier run signed in to Tailscale keeps its own DNS (a tailnet's name servers can stop the downloads)
+if command -v tailscale >/dev/null && tailscale status --json 2>/dev/null | grep -q '"BackendState": *"Running"'; then
+  tailscale set --accept-dns=false >/dev/null 2>&1 || true
+fi
+# The update access goes on stdin into a throwaway docker config, never onto a command line. Anything but a refusal is
+# tried again for about a minute; docker's own words are shown (they never hold the secret)
+login_err=""
+for try in 1 2 3 4 5 6; do
+  if login_err=$(printf '%s\n' "$SECRET" | DOCKER_CONFIG="$WORK/dc" docker login "$REGISTRY" -u "$SERVER" --password-stdin 2>&1 >/dev/null); then
+    login_err=""; break
+  fi
+  login_err=${login_err:-docker login failed}
+  grep -qiE 'unauthorized|denied|401' <<< "$login_err" && break
+  [ "$try" = 6 ] && break
+  echo "   $REGISTRY did not answer (try $try of 6); trying again in $((try * ${STRATO_RETRY_WAIT_S:-5})) s"
+  sleep $((try * ${STRATO_RETRY_WAIT_S:-5}))
+done
+[ -z "$login_err" ] || die "could not sign in to $REGISTRY just after activating; run this again in a few minutes (the same install key works again on this machine). docker said: $(tail -n 1 <<< "$login_err")"
 DOCKER_CONFIG="$WORK/dc" docker pull --quiet "$IMAGE" >/dev/null || die "could not download Strato ($IMAGE); Strato Admin may have no GitHub key yet"
 DOCKER_CONFIG="$WORK/dc" docker logout "$REGISTRY" >/dev/null 2>&1 || true
 rm -rf "$WORK/dc"
